@@ -18,7 +18,10 @@ record() {  # $1=name $2=url
   mkdir -p "$BASE/$1"
   while true; do
     OUT="$BASE/$1/$1_%Y-%m-%d_%H-%M-%S.mkv"
-    VOPT="-c copy"   # plain copy, no conversion (low CPU)
+    case "$1" in
+      Takapiha_wide*) VOPT="-c copy -an" ;;   # TEST: no audio track
+      *) VOPT="-c copy" ;;                    # plain copy, no conversion (low CPU)
+    esac
     echo "[$1] STREAMINFO $(ffprobe -v error -rtsp_transport tcp -show_entries stream=codec_type,codec_name,profile,width,height,avg_frame_rate,pix_fmt,sample_rate,channels -of compact=p=0:nk=0 "$2" 2>&1 | tr '
 ' ' ')"
     ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp -i "$2"       $VOPT -f segment -segment_time "$SEG" -segment_atclocktime 1       -reset_timestamps 1 -strftime 1 "$OUT"

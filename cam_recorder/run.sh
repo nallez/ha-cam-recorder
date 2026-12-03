@@ -19,7 +19,7 @@ record() {  # $1=name $2=url
   while true; do
     ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp -i "$2" \
       -c copy -f segment -segment_time "$SEG" -segment_atclocktime 1 \
-      -reset_timestamps 1 -strftime 1 "$BASE/$1/%Y-%m-%d_%H-%M-%S.mkv"
+      -reset_timestamps 1 -strftime 1 "$BASE/$1/$1_%Y-%m-%d_%H-%M-%S.mkv"
     echo "[$1] ffmpeg exited, retrying in 10s"; sleep 10
   done
 }

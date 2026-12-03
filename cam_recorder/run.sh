@@ -17,9 +17,16 @@ fi
 record() {  # $1=name $2=url
   mkdir -p "$BASE/$1"
   while true; do
-    ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp -i "$2" \
-      -c copy -f segment -segment_time "$SEG" -segment_atclocktime 1 \
-      -reset_timestamps 1 -strftime 1 "$BASE/$1/$1_%Y-%m-%d_%H-%M-%S.mkv"
+    CODEC=$(ffprobe -v error -rtsp_transport tcp -select_streams v:0       -show_entries stream=codec_name -of csv=p=0 "$2" 2>/dev/null | head -n1)
+    OUT="$BASE/$1/$1_%Y-%m-%d_%H-%M-%S.mkv"
+    case "$1" in
+      *_sub) VOPT="-c copy" ;;                         # sub streams: always copy
+      *) if [ "$CODEC" = "hevc" ]; then                # H.265 full-quality: convert to H.264
+           VOPT="-vf scale=1280:-2 -c:v libx264 -preset ultrafast -crf 27 -pix_fmt yuv420p -c:a aac"
+           echo "[$1] H.265 detected - converting to H.264"
+         else VOPT="-c copy"; fi ;;
+    esac
+    ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp -i "$2"       $VOPT -f segment -segment_time "$SEG" -segment_atclocktime 1       -reset_timestamps 1 -strftime 1 "$OUT"
     echo "[$1] ffmpeg exited, retrying in 10s"; sleep 10
   done
 }

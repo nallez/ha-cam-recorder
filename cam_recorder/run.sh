@@ -45,9 +45,9 @@ clip_epoch() {  # $1 = clip path -> epoch of its start (read from the file name)
   date -d "${d:0:10} ${d:11:2}:${d:14:2}:${d:17:2}" +%s 2>/dev/null
 }
 
-add_event() {  # $1=camera folder, $2=epoch
+add_event() {  # $1=camera folder, $2=epoch, $3=sensor label
   local t obj
-  t=$(date -d "@$2" '+%d.%m. %H:%M:%S')
+  t=$(date -d "@$2" '+%d.%m. %H:%M:%S')${3:+ ($3)}
   obj=$(jq -cn --arg id "$1_$2" --arg cam "$1" --argjson ep "$2" --arg t "$t" \
     '{id:$id,cam:$cam,ep:$ep,time:$t,status:"pending",url:""}')
   jq -c --argjson e "$obj" '([$e] + .)[0:50]' "$EVENTS" > "$EVENTS.tmp" && mv "$EVENTS.tmp" "$EVENTS"
@@ -104,23 +104,53 @@ publish_events() {
     || true
 }
 
+resolve() {  # $1=entity_id prefix -> motion/human/person type sensors of that device
+  curl -s -m 15 -H "$AUTH" "$API/states" | jq -r --arg p "$1" \
+    '.[] | .entity_id | select(startswith($p))
+     | select(test("motion|human|person|people|alarm|intrusion|detect|pir|body|vehicle|cross";"i"))
+     | select(test("storage|failure|tamper|connect|battery|power|signal|disk";"i")|not)' 2>/dev/null
+}
+
 poll_motion() {
-  local m ent resp st lc ep last now cam
+  local i=0 m pat cams ents ent cf new resp st lc ep now cam last lbl
   while read -r m; do
-    ent=$(jq -r .entity <<<"$m")
-    resp=$(curl -s -m 5 -H "$AUTH" "$API/states/$ent") || continue
-    st=$(jq -r '.state // empty' <<<"$resp" 2>/dev/null)
-    lc=$(jq -r '.last_changed // empty' <<<"$resp" 2>/dev/null)
-    [ "$st" = "on" ] && [ -n "$lc" ] || continue
-    [ "$(cat "/data/seen_$ent" 2>/dev/null)" = "$lc" ] && continue
-    echo "$lc" > "/data/seen_$ent"
-    ep=$(date -d "$lc" +%s) || continue
-    now=$(date +%s)
-    [ $((now-ep)) -gt $((2*SEG)) ] && continue          # old, from before the add-on started
-    last=$(cat "/data/last_$ent" 2>/dev/null || echo 0)
-    [ $((ep-last)) -lt 60 ] && continue                 # merge bursts of motion into one event
-    echo "$ep" > "/data/last_$ent"
-    for cam in $(jq -r '.cameras[]' <<<"$m"); do add_event "$cam" "$ep"; done
+    i=$((i+1))
+    pat=$(jq -r .entity <<<"$m")
+    cams=$(jq -r '.cameras[]' <<<"$m")
+    if [[ "$pat" == *'*' ]]; then
+      # "binary_sensor.xxx_*": watch every motion/human sensor that starts with this; list refreshed every minute
+      cf="/data/ents_$i"
+      if [ -z "$(find "$cf" -mmin -1 2>/dev/null)" ]; then
+        new=$(resolve "${pat%\*}")
+        if [ -n "$new" ]; then
+          [ "$new" != "$(cat "$cf" 2>/dev/null)" ] && echo "[motion] watching ${pat}: $(echo $new)"
+          printf '%s\n' "$new" > "$cf"
+        else
+          touch "$cf"
+        fi
+      fi
+      ents=$(cat "$cf" 2>/dev/null)
+    else
+      ents=$pat
+    fi
+    for ent in $ents; do
+      resp=$(curl -s -m 5 -H "$AUTH" "$API/states/$ent") || continue
+      st=$(jq -r '.state // empty' <<<"$resp" 2>/dev/null)
+      lc=$(jq -r '.last_changed // empty' <<<"$resp" 2>/dev/null)
+      [ "$st" = "on" ] && [ -n "$lc" ] || continue
+      [ "$(cat "/data/seen_$ent" 2>/dev/null)" = "$lc" ] && continue
+      echo "$lc" > "/data/seen_$ent"
+      ep=$(date -d "$lc" +%s) || continue
+      now=$(date +%s)
+      [ $((now-ep)) -gt $((2*SEG)) ] && continue          # old, from before the add-on started
+      lbl=${ent#*.}
+      for cam in $cams; do
+        last=$(cat "/data/last_$cam" 2>/dev/null || echo 0)
+        [ $((ep-last)) -lt 60 ] && continue               # merge bursts / several sensors into one event
+        echo "$ep" > "/data/last_$cam"
+        add_event "$cam" "$ep" "$lbl"
+      done
+    done
   done < <(jq -c '.motion[]?' "$OPTS")
 }
 

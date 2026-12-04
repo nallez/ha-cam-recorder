@@ -14,16 +14,19 @@ if [ ! -f "$RCLONE_CONFIG" ]; then
   echo "WARN: $RCLONE_CONFIG missing - recording locally only until you add it."
 fi
 
-# One-time cleanup (2026-12-03): delete clips recorded before the timestamp fix (before 21:53)
-MARK="$BASE/.cleaned_20261203"
-if [ ! -f "$MARK" ] && [ -d "$BASE" ]; then
-  find "$BASE" -name '*.mkv' | while read -r f; do
-    stamp=$(basename "$f" .mkv | awk -F_ '{print $(NF-1)"_"$NF}')
-    if [[ "$stamp" < "2026-12-03_21-53-00" ]]; then rm -f "$f"; fi
-  done
-  for d in cam1 cam1_pt cam1_sub cam1_pt_sub cam2 cam2_sub; do rmdir "$BASE/$d" 2>/dev/null; done
-  touch "$MARK"; echo "one-time cleanup of old clips done"
-fi
+# ---- motion-saved clips (kept permanently, outside the 72h cleanup) ----
+# Saved under HA's www folder so the dashboard can link to them (/local/...).
+# The folder name contains a random secret so the links cannot be guessed.
+[ -f /data/secret ] || tr -d '-' < /proc/sys/kernel/random/uuid > /data/secret
+SECRET=$(cat /data/secret)
+WEBDIR="cam_saved_$SECRET"
+SAVED_ROOT="/homeassistant/www/$WEBDIR"
+SAVED_REMOTE="${DPATH}_Saved"
+EVENTS=/data/events.json
+[ -f "$EVENTS" ] || echo '[]' > "$EVENTS"
+API="http://supervisor/core/api"
+AUTH="Authorization: Bearer ${SUPERVISOR_TOKEN:-}"
+echo "[motion] saved clips -> $SAVED_ROOT (www exists: $([ -d /homeassistant/www ] && echo yes || echo NO)), token: $([ -n "${SUPERVISOR_TOKEN:-}" ] && echo yes || echo NO)"
 
 record() {  # $1=name $2=url
   mkdir -p "$BASE/$1"
@@ -31,10 +34,104 @@ record() {  # $1=name $2=url
     OUT="$BASE/$1/$1_%Y-%m-%d_%H-%M-%S.mkv"
     IOPT="-use_wallclock_as_timestamps 1 -fflags +genpts"   # rebuild timestamps (cameras send broken ones)
     VOPT="-c copy"                                          # plain copy, no conversion (low CPU)
-    echo "[$1] STREAMINFO $(ffprobe -v error -rtsp_transport tcp -show_entries stream=codec_type,codec_name,profile,width,height,avg_frame_rate,pix_fmt,sample_rate,channels -of compact=p=0:nk=0 "$2" 2>&1 | tr '
-' ' ')"
-    ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp $IOPT -i "$2"       $VOPT -f segment -segment_time "$SEG" -segment_atclocktime 1       -reset_timestamps 1 -strftime 1 "$OUT"
+    echo "[$1] STREAMINFO $(ffprobe -v error -rtsp_transport tcp -show_entries stream=codec_type,codec_name,profile,width,height,avg_frame_rate,pix_fmt,sample_rate,channels -of compact=p=0:nk=0 "$2" 2>&1 | tr '\n' ' ')"
+    ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp $IOPT -i "$2" $VOPT -f segment -segment_time "$SEG" -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 "$OUT"
     echo "[$1] ffmpeg exited, retrying in 10s"; sleep 10
+  done
+}
+
+clip_epoch() {  # $1 = clip path -> epoch of its start (read from the file name)
+  local b d; b=$(basename "$1" .mkv); d=${b: -19}
+  date -d "${d:0:10} ${d:11:2}:${d:14:2}:${d:17:2}" +%s 2>/dev/null
+}
+
+add_event() {  # $1=camera folder, $2=epoch
+  local t obj
+  t=$(date -d "@$2" '+%d.%m. %H:%M:%S')
+  obj=$(jq -cn --arg id "$1_$2" --arg cam "$1" --argjson ep "$2" --arg t "$t" \
+    '{id:$id,cam:$cam,ep:$ep,time:$t,status:"pending",url:""}')
+  jq -c --argjson e "$obj" '([$e] + .)[0:50]' "$EVENTS" > "$EVENTS.tmp" && mv "$EVENTS.tmp" "$EVENTS"
+  echo "[motion] event $1 at $t"
+}
+
+set_status() {  # $1=id $2=status $3=url
+  jq -c --arg id "$1" --arg s "$2" --arg u "$3" \
+    'map(if .id==$id then .status=$s | .url=$u else . end)' "$EVENTS" > "$EVENTS.tmp" && mv "$EVENTS.tmp" "$EVENTS"
+}
+
+finish_event() {  # $1=id $2=camera folder $3=epoch of the motion
+  local id=$1 cam=$2 ep=$3 now f s i n ci=-1 li=-1 from to off
+  local -a F=() S=()
+  now=$(date +%s)
+  while read -r f; do
+    [ -n "$f" ] || continue
+    s=$(clip_epoch "$f") || continue
+    F+=("$f"); S+=("$s")
+  done < <(ls "$BASE/$cam"/*.mkv 2>/dev/null | sort)
+  n=${#F[@]}
+  for ((i=0;i<n;i++)); do
+    [ "${S[i]}" -le "$ep" ] && ci=$i
+    [ "${S[i]}" -le $((ep-5)) ] && li=$i
+  done
+  if [ $ci -lt 0 ] || [ $((ep-S[ci])) -gt $((SEG+120)) ]; then
+    [ $((now-ep)) -gt $((3*SEG)) ] && set_status "$id" nofile ""
+    return
+  fi
+  # wait until the clip after the one containing the motion is complete
+  [ $now -ge $((S[ci]+2*SEG+20)) ] || [ $((now-ep)) -gt $((3*SEG)) ] || return
+  [ $li -ge 0 ] || li=$ci
+  from=$ci; [ $ci -gt 0 ] && from=$((ci-1))
+  to=$ci;   [ $((ci+1)) -lt $n ] && to=$((ci+1))
+  [ $li -lt $from ] && from=$li
+  mkdir -p "$SAVED_ROOT/$cam"
+  for ((i=from;i<=to;i++)); do cp -n "${F[i]}" "$SAVED_ROOT/$cam/"; done
+  off=$((ep-5-S[li])); [ $off -lt 0 ] && off=0
+  set_status "$id" saved "/local/$WEBDIR/$cam/$(basename "${F[li]}")#t=$off"
+  echo "[motion] saved $((to-from+1)) clips for $cam, link starts at ${off}s"
+}
+
+process_events() {
+  local id cam ep
+  while IFS=$'\t' read -r id cam ep; do
+    [ -n "$id" ] && finish_event "$id" "$cam" "$ep"
+  done < <(jq -r '.[] | select(.status=="pending") | [.id,.cam,.ep] | @tsv' "$EVENTS")
+}
+
+publish_events() {
+  [ -n "${SUPERVISOR_TOKEN:-}" ] || return 0
+  jq -c '{state:(length|tostring), attributes:{friendly_name:"Camera motion clips", icon:"mdi:motion-sensor", events:.}}' "$EVENTS" \
+    | curl -s -m 10 -o /dev/null -X POST -H "$AUTH" -H "Content-Type: application/json" -d @- "$API/states/sensor.camera_motion_clips" \
+    || true
+}
+
+poll_motion() {
+  local m ent resp st lc ep last now cam
+  while read -r m; do
+    ent=$(jq -r .entity <<<"$m")
+    resp=$(curl -s -m 5 -H "$AUTH" "$API/states/$ent") || continue
+    st=$(jq -r '.state // empty' <<<"$resp" 2>/dev/null)
+    lc=$(jq -r '.last_changed // empty' <<<"$resp" 2>/dev/null)
+    [ "$st" = "on" ] && [ -n "$lc" ] || continue
+    [ "$(cat "/data/seen_$ent" 2>/dev/null)" = "$lc" ] && continue
+    echo "$lc" > "/data/seen_$ent"
+    ep=$(date -d "$lc" +%s) || continue
+    now=$(date +%s)
+    [ $((now-ep)) -gt $((2*SEG)) ] && continue          # old, from before the add-on started
+    last=$(cat "/data/last_$ent" 2>/dev/null || echo 0)
+    [ $((ep-last)) -lt 60 ] && continue                 # merge bursts of motion into one event
+    echo "$ep" > "/data/last_$ent"
+    for cam in $(jq -r '.cameras[]' <<<"$m"); do add_event "$cam" "$ep"; done
+  done < <(jq -c '.motion[]?' "$OPTS")
+}
+
+motion_loop() {
+  local n=0
+  publish_events
+  while true; do
+    poll_motion
+    n=$((n+1))
+    if [ $((n%6)) -eq 0 ]; then process_events; publish_events; fi
+    sleep 5
   done
 }
 
@@ -42,6 +139,7 @@ for i in $(seq 0 $(( $(jq '.cameras|length' $OPTS) - 1 ))); do
   N=$(jq -r ".cameras[$i].name" $OPTS); U=$(jq -r ".cameras[$i].url" $OPTS)
   record "$N" "$U" &
 done
+motion_loop &
 
 while true; do
   sleep "$INT"
@@ -52,4 +150,9 @@ while true; do
   rclone copy "$BASE" "$REMOTE:$DPATH" --min-age 2m --max-age "${RET_H}h" --transfers 2 \
     || echo "upload failed, will retry"
   rclone delete "$REMOTE:$DPATH" --min-age "${RET_H}h" || true
+  # motion-saved clips: copied to their own Drive folder, never deleted
+  if [ -d "$SAVED_ROOT" ]; then
+    rclone copy "$SAVED_ROOT" "$REMOTE:$SAVED_REMOTE" --min-age 30s --transfers 2 \
+      || echo "saved-clip upload failed, will retry"
+  fi
 done

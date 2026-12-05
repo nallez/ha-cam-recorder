@@ -112,11 +112,17 @@ resolve() {  # $1=entity_id prefix -> motion/human/person type sensors of that d
 }
 
 poll_motion() {
-  local i=0 m pat cams ents ent cf new resp st lc ep now cam last lbl
+  local i=0 m pat cams ents ent cf new resp st lc ep now cam last lbl en off
   while read -r m; do
     i=$((i+1))
     pat=$(jq -r .entity <<<"$m")
     cams=$(jq -r '.cameras[]' <<<"$m")
+    # optional on/off switch in HA (input_boolean): when "off", events from these cameras are ignored
+    off=0
+    en=$(jq -r '.enabled // empty' <<<"$m")
+    if [ -n "$en" ]; then
+      [ "$(curl -s -m 5 -H "$AUTH" "$API/states/$en" | jq -r '.state // empty' 2>/dev/null)" = "off" ] && off=1
+    fi
     if [[ "$pat" == *'*' ]]; then
       # "binary_sensor.xxx_*": watch every motion/human sensor that starts with this; list refreshed every minute
       cf="/data/ents_$i"
@@ -140,6 +146,7 @@ poll_motion() {
       [ "$st" = "on" ] && [ -n "$lc" ] || continue
       [ "$(cat "/data/seen_$ent" 2>/dev/null)" = "$lc" ] && continue
       echo "$lc" > "/data/seen_$ent"
+      [ "$off" = 1 ] && continue                          # switched off in HA
       ep=$(date -d "$lc" +%s) || continue
       now=$(date +%s)
       [ $((now-ep)) -gt $((2*SEG)) ] && continue          # old, from before the add-on started

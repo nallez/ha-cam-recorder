@@ -28,6 +28,17 @@ API="http://supervisor/core/api"
 AUTH="Authorization: Bearer ${SUPERVISOR_TOKEN:-}"
 echo "[motion] saved clips -> $SAVED_ROOT (www exists: $([ -d /homeassistant/www ] && echo yes || echo NO)), token: $([ -n "${SUPERVISOR_TOKEN:-}" ] && echo yes || echo NO)"
 
+# One-time cleanup: option "purge_saved" lists camera folders whose saved event clips are deleted
+# (local copy + Drive copy, which goes to the Drive trash) and whose entries leave the event list.
+for c in $(jq -r '.purge_saved[]?' "$OPTS"); do
+  echo "[purge] deleting saved event clips for $c"
+  rm -rf "${SAVED_ROOT:?}/$c"
+  jq -c --arg c "$c" 'map(select(.cam != $c))' "$EVENTS" > "$EVENTS.tmp" && mv "$EVENTS.tmp" "$EVENTS"
+  if [ -f "$RCLONE_CONFIG" ]; then
+    rclone purge "$REMOTE:$SAVED_REMOTE/$c" && echo "[purge] Drive copy of $c deleted" || echo "[purge] Drive delete failed or nothing there"
+  fi
+done
+
 record() {  # $1=name $2=url
   mkdir -p "$BASE/$1"
   while true; do

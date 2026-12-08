@@ -201,16 +201,14 @@ poll_motion() {
 probe_events() {  # $1=camera name: diagnostic, logs what the camera's local ISAPI event feed sends (15 min)
   local url u pw host base
   url=$(jq -r --arg n "$1" '.cameras[] | select(.name==$n) | .url' "$OPTS")
-  u=$(sed -E 's#rtsp://([^:]+):.*##' <<<"$url")
-  pw=$(sed -E 's#rtsp://[^:]+:(.*)@[^@]+$##' <<<"$url")
-  host=$(sed -E 's#.*@([^:/]+).*##' <<<"$url")
+  u=$(sed -E 's#rtsp://([^:]+):.*#\1#' <<<"$url")
+  pw=$(sed -E 's#rtsp://[^:]+:(.*)@[^@]+$#\1#' <<<"$url")
+  host=$(sed -E 's#.*@([^:/]+).*#\1#' <<<"$url")
   base="http://$host/ISAPI"
-  echo "[probe $1] device: $(curl -s -m 8 --digest -u "$u:$pw" "$base/System/deviceInfo" | grep -oE '<(model|firmwareVersion)>[^<]*' | tr '
-' ' ')"
-  echo "[probe $1] supported event triggers: $(curl -s -m 8 --digest -u "$u:$pw" "$base/Event/triggers" | grep -oE '<eventType>[^<]*' | sed 's/<eventType>//' | tr '
-' ' ')"
+  echo "[probe $1] device: $(curl -s -m 8 --digest -u "$u:$pw" "$base/System/deviceInfo" | grep -oE '<(model|firmwareVersion)>[^<]*' | tr '\n' ' ')"
+  echo "[probe $1] supported event triggers: $(curl -s -m 8 --digest -u "$u:$pw" "$base/Event/triggers" | grep -oE '<eventType>[^<]*' | sed 's/<eventType>//' | tr '\n' ' ')"
   echo "[probe $1] listening to $base/Event/notification/alertStream for 15 min"
-  curl -sN --digest -u "$u:$pw" -m 900 "$base/Event/notification/alertStream" 2>&1     | grep --line-buffered -oE '<(eventType|eventState|channelID|targetType|dateTime)>[^<]*|curl: .*' | sed -u "s/^/[probe $1] /"
+  curl -sN --digest -u "$u:$pw" -m 900 "$base/Event/notification/alertStream" 2>&1 | grep --line-buffered -oE '<(eventType|eventState|channelID|targetType|dateTime)>[^<]*|curl: .*' | sed -u "s/^/[probe $1] /"
   echo "[probe $1] listening ended"
 }
 

@@ -46,7 +46,17 @@ record() {  # $1=name $2=url
     IOPT="-use_wallclock_as_timestamps 1 -fflags +genpts"   # rebuild timestamps (cameras send broken ones)
     VOPT="-c copy"                                          # plain copy, no conversion (low CPU)
     echo "[$1] STREAMINFO $(ffprobe -v error -rtsp_transport tcp -show_entries stream=codec_type,codec_name,profile,width,height,avg_frame_rate,pix_fmt,sample_rate,channels -of compact=p=0:nk=0 "$2" 2>&1 | tr '\n' ' ')"
-    ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp $IOPT -i "$2" $VOPT -f segment -segment_time "$SEG" -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 "$OUT"
+    ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp $IOPT -i "$2" $VOPT -f segment -segment_time "$SEG" -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 "$OUT" &
+    FP=$!
+    # watchdog: a stalled stream keeps ffmpeg alive without writing anything (this left Etuovi empty for days)
+    sleep 60
+    while kill -0 $FP 2>/dev/null; do
+      if [ -z "$(find "$BASE/$1" -name '*.mkv' -mmin -2 2>/dev/null)" ]; then
+        echo "[$1] no new data for 2 min, restarting ffmpeg"; kill $FP 2>/dev/null; sleep 3; kill -9 $FP 2>/dev/null; break
+      fi
+      sleep 30
+    done
+    wait $FP 2>/dev/null
     echo "[$1] ffmpeg exited, retrying in 10s"; sleep 10
   done
 }

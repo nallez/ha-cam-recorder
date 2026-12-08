@@ -212,6 +212,35 @@ probe_events() {  # $1=camera name: diagnostic, logs what the camera's local ISA
   echo "[probe $1] listening ended"
 }
 
+human_cam() {  # $1=camera $2=stream url $3=human switch $4=event-recording switch: person detection -> events
+  local line tag cam ep sc last
+  /opt/venv/bin/python /detect.py "$1" "$2" "$3" "$4" 2>&1 | while IFS= read -r line; do
+    case "$line" in
+      TRIGGER\ *)
+        read -r tag cam ep sc <<<"$line"
+        last=$(cat "/data/last_$cam" 2>/dev/null || echo 0)
+        [ $((ep-last)) -lt 60 ] && continue
+        echo "$ep" > "/data/last_$cam"
+        add_event "$cam" "$ep" "person $sc"
+        ;;
+      *) echo "$line" ;;
+    esac
+  done
+}
+
+start_human() {  # one detector per camera of every "motion" entry that has a human switch
+  local m sw en cam url
+  while read -r m; do
+    sw=$(jq -r '.human // empty' <<<"$m"); [ -n "$sw" ] || continue
+    en=$(jq -r '.enabled // empty' <<<"$m")
+    for cam in $(jq -r '.cameras[]' <<<"$m"); do
+      url=$(jq -r --arg n "${cam}_sub" '[.cameras[] | select(.name==$n) | .url][0] // empty' "$OPTS")
+      [ -n "$url" ] || url=$(jq -r --arg n "$cam" '[.cameras[] | select(.name==$n) | .url][0] // empty' "$OPTS")
+      [ -n "$url" ] && human_cam "$cam" "$url" "$sw" "$en" &
+    done
+  done < <(jq -c '.motion[]?' "$OPTS")
+}
+
 motion_loop() {
   local n=0
   publish_events
@@ -228,6 +257,7 @@ for i in $(seq 0 $(( $(jq '.cameras|length' $OPTS) - 1 ))); do
   record "$N" "$U" &
 done
 motion_loop &
+start_human
 for N in $(jq -r '.probe_events[]?' "$OPTS"); do probe_events "$N" & done
 
 # Per-camera quality mode. Each "motion" entry may name a switch (full_quality). When that switch is OFF

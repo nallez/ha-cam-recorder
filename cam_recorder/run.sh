@@ -199,13 +199,39 @@ for i in $(seq 0 $(( $(jq '.cameras|length' $OPTS) - 1 ))); do
 done
 motion_loop &
 
+# Per-camera quality mode. Each "motion" entry may name a switch (full_quality). When that switch is OFF
+# the camera's full-quality (main) clips are "events only": they are not backed up to Drive and are
+# kept on the Pi for only BUF_MIN minutes (long enough to be saved when a motion event happens).
+# The low-resolution (_sub) clips are always recorded and backed up.
+BUF_MIN=90
+EXCL=(); BUFDIRS=()
+refresh_modes() {
+  local m sw st cam
+  EXCL=(); BUFDIRS=()
+  [ -n "${SUPERVISOR_TOKEN:-}" ] || return 0
+  while read -r m; do
+    sw=$(jq -r '.full_quality // empty' <<<"$m")
+    [ -n "$sw" ] || continue
+    st=$(curl -s -m 5 -H "$AUTH" "$API/states/$sw" | jq -r '.state // empty' 2>/dev/null)
+    if [ "$st" = "off" ]; then
+      for cam in $(jq -r '.cameras[]' <<<"$m"); do
+        EXCL+=(--exclude "/$cam/**"); BUFDIRS+=("$cam")
+      done
+    fi
+  done < <(jq -c '.motion[]?' "$OPTS")
+  [ ${#BUFDIRS[@]} -gt 0 ] && echo "[quality] events-only (not backed up to Drive): ${BUFDIRS[*]}"
+  return 0
+}
+
 while true; do
   sleep "$INT"
+  refresh_modes
   # local retention
   find "$BASE" -name '*.mkv' -mmin +"$RET_MIN" -delete
+  for d in "${BUFDIRS[@]}"; do find "$BASE/$d" -name '*.mkv' -mmin +"$BUF_MIN" -delete; done
   [ -f "$RCLONE_CONFIG" ] || continue
   # skip files still being written (modified in last 2 min)
-  rclone copy "$BASE" "$REMOTE:$DPATH" --min-age 2m --max-age "${RET_H}h" --transfers 2 \
+  rclone copy "$BASE" "$REMOTE:$DPATH" --min-age 2m --max-age "${RET_H}h" --transfers 2 "${EXCL[@]}" \
     || echo "upload failed, will retry"
   rclone delete "$REMOTE:$DPATH" --min-age "${RET_H}h" --drive-use-trash=false || true   # permanent: do not fill Drive trash
   # motion-saved clips: copied to their own Drive folder, never deleted

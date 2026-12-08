@@ -89,11 +89,12 @@ def run_stream():
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-timeout", "15000000",
            "-threads", "1", "-i", URL, "-an", "-vf", "fps=%d,scale=%d:%d" % (FPS, SIZE, SIZE),
            "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=FRAME_BYTES * 4)
+    errfile = "/tmp/ff_%s.log" % CAM
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=open(errfile, "w"), bufsize=FRAME_BYTES * 4)
     prev = None
     active = 0
     conf = confidence()
-    last_check = last_stat = time.time()
+    last_check = last_stat = started = time.time()
     last_trigger = 0.0
     frames = gated = runs = hits = 0
     top = 0.0
@@ -101,10 +102,16 @@ def run_stream():
         while True:
             buf = read_frame(proc)
             if buf is None:
-                log("stream ended")
+                try:
+                    tail = " | ".join(open(errfile).read().strip().splitlines()[-3:])
+                except Exception:
+                    tail = ""
+                log("stream ended after %d frames: %s" % (frames, tail[:300].replace(URL, "<url>")))
                 return
             frames += 1
             now = time.time()
+            if frames == 1:
+                log("stream open, receiving frames")
             if now - last_check > 30:
                 last_check = now
                 if not enabled():
@@ -127,10 +134,11 @@ def run_stream():
                     if now - last_trigger >= MIN_GAP:
                         last_trigger = now
                         print("TRIGGER %s %d %.2f" % (CAM, int(now) - 1, score), flush=True)
-            if now - last_stat > 600:
+            if now - last_stat > (120 if gated else 600):
                 last_stat = now
-                log("last 10 min: %d frames, %d with movement, %d detector runs, %d person hits, best score %.2f (limit %.2f)"
-                    % (frames, gated, runs, hits, top, conf))
+                log("last %ds: %d frames, %d with movement, %d detector runs, %d person hits, best score %.2f (limit %.2f)"
+                    % (now - started, frames, gated, runs, hits, top, conf))
+                started = now
                 frames = gated = runs = hits = 0
                 top = 0.0
     finally:

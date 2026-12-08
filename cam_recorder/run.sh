@@ -48,24 +48,47 @@ want_kf() {  # $1=camera -> prints 1 if its keyframes switch is on (keyframe-onl
   [ "$st" = "on" ] && echo 1 || echo 0
 }
 
+want_human() {  # $1=stream name -> prints 1 when person detection wants the picture of this *_sub stream
+  local base sw en
+  case "$1" in *_sub) base=${1%_sub} ;; *) echo 0; return ;; esac
+  [ -n "${SUPERVISOR_TOKEN:-}" ] || { echo 0; return; }
+  sw=$(jq -r --arg c "$base" '[.motion[]? | select(.cameras | index($c)) | .human // empty][0] // empty' "$OPTS")
+  [ -n "$sw" ] || { echo 0; return; }
+  [ "$(curl -s -m 5 -H "$AUTH" "$API/states/$sw" | jq -r '.state // empty' 2>/dev/null)" = "on" ] || { echo 0; return; }
+  en=$(jq -r --arg c "$base" '[.motion[]? | select(.cameras | index($c)) | .enabled // empty][0] // empty' "$OPTS")
+  if [ -n "$en" ] && [ "$(curl -s -m 5 -H "$AUTH" "$API/states/$en" | jq -r '.state // empty' 2>/dev/null)" = "off" ]; then echo 0; return; fi
+  echo 1
+}
+
 record() {  # $1=name $2=url
   mkdir -p "$BASE/$1"
-  local KF
+  local KF HM
   while true; do
     KF=$(want_kf "$1")
+    HM=$(want_human "$1")
+    FRAMEOUT=()
+    if [ "$HM" = 1 ]; then
+      # second output of the same ffmpeg: newest 300x300 picture, ~3 per second, for the person detector
+      mkdir -p /tmp/frames
+      FRAMEOUT=(-map 0:v:0 -an -vf "fps=3,scale=300:300" -c:v ppm -f image2 -update 1 -atomic_writing 1 "/tmp/frames/${1%_sub}.ppm")
+      echo "[$1] also feeding the person detector"
+    fi
     OUT="$BASE/$1/$1_%Y-%m-%d_%H-%M-%S.mkv"
     IOPT="-use_wallclock_as_timestamps 1 -fflags +genpts"   # rebuild timestamps (cameras send broken ones)
     VOPT="-c copy"                                          # plain copy, no conversion (low CPU)
     # keyframe-only: still a plain copy, but every non-keyframe packet is dropped (~1 fps, ~90% smaller)
     [ "$KF" = 1 ] && { VOPT="-c copy -bsf:v noise=drop=not(key)"; echo "[$1] keyframe-only recording"; }
     echo "[$1] STREAMINFO $(ffprobe -v error -rtsp_transport tcp -show_entries stream=codec_type,codec_name,profile,width,height,avg_frame_rate,pix_fmt,sample_rate,channels -of compact=p=0:nk=0 "$2" 2>&1 | tr '\n' ' ')"
-    ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp $IOPT -i "$2" $VOPT -f segment -segment_time "$SEG" -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 "$OUT" &
+    ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp $IOPT -i "$2" $VOPT -f segment -segment_time "$SEG" -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 "$OUT" "${FRAMEOUT[@]}" &
     FP=$!
     # watchdog: a stalled stream keeps ffmpeg alive without writing anything (this left Etuovi empty for days)
     sleep 60
     while kill -0 $FP 2>/dev/null; do
       if [ -z "$(find "$BASE/$1" -name '*.mkv' -mmin -2 2>/dev/null)" ]; then
         echo "[$1] no new data for 2 min, restarting ffmpeg"; kill $FP 2>/dev/null; sleep 3; kill -9 $FP 2>/dev/null; break
+      fi
+      if [ "$(want_human "$1")" != "$HM" ]; then
+        echo "[$1] person-detection mode changed, restarting ffmpeg"; kill $FP 2>/dev/null; sleep 3; kill -9 $FP 2>/dev/null; break
       fi
       if [ "$(want_kf "$1")" != "$KF" ]; then
         echo "[$1] recording mode changed, restarting ffmpeg"; kill $FP 2>/dev/null; sleep 3; kill -9 $FP 2>/dev/null; break
@@ -212,7 +235,7 @@ probe_events() {  # $1=camera name: diagnostic, logs what the camera's local ISA
   echo "[probe $1] listening ended"
 }
 
-human_cam() {  # $1=camera $2=stream url $3=human switch $4=event-recording switch: person detection -> events
+human_cam() {  # $1=camera $2=picture file $3=human switch $4=event-recording switch: person detection -> events
   local line tag cam ep sc last
   /opt/venv/bin/python /detect.py "$1" "$2" "$3" "$4" 2>&1 | while IFS= read -r line; do
     case "$line" in
@@ -229,14 +252,12 @@ human_cam() {  # $1=camera $2=stream url $3=human switch $4=event-recording swit
 }
 
 start_human() {  # one detector per camera of every "motion" entry that has a human switch
-  local m sw en cam url
+  local m sw en cam
   while read -r m; do
     sw=$(jq -r '.human // empty' <<<"$m"); [ -n "$sw" ] || continue
     en=$(jq -r '.enabled // empty' <<<"$m")
     for cam in $(jq -r '.cameras[]' <<<"$m"); do
-      url=$(jq -r --arg n "${cam}_sub" '[.cameras[] | select(.name==$n) | .url][0] // empty' "$OPTS")
-      [ -n "$url" ] || url=$(jq -r --arg n "$cam" '[.cameras[] | select(.name==$n) | .url][0] // empty' "$OPTS")
-      [ -n "$url" ] && human_cam "$cam" "$url" "$sw" "$en" &
+      human_cam "$cam" "/tmp/frames/$cam.ppm" "$sw" "$en" &
     done
   done < <(jq -c '.motion[]?' "$OPTS")
 }

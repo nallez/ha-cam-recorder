@@ -197,7 +197,7 @@ while true; do
   # skip files still being written (modified in last 2 min)
   rclone copy "$BASE" "$REMOTE:$DPATH" --min-age 2m --max-age "${RET_H}h" --transfers 2 \
     || echo "upload failed, will retry"
-  rclone delete "$REMOTE:$DPATH" --min-age "${RET_H}h" || true
+  rclone delete "$REMOTE:$DPATH" --min-age "${RET_H}h" --drive-use-trash=false || true   # permanent: do not fill Drive trash
   # motion-saved clips: copied to their own Drive folder, never deleted
   if [ -d "$SAVED_ROOT" ]; then
     rclone copy "$SAVED_ROOT" "$REMOTE:$SAVED_REMOTE" --min-age 30s --transfers 2 \

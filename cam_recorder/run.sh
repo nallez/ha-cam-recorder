@@ -52,7 +52,7 @@ want_human() {  # $1=stream name -> prints 1 when person detection wants the pic
   local base sw en
   case "$1" in *_sub) base=${1%_sub} ;; *) echo 0; return ;; esac
   [ -n "${SUPERVISOR_TOKEN:-}" ] || { echo 0; return; }
-  sw=$(jq -r --arg c "$base" '[.motion[]? | select(.cameras | index($c)) | .human // empty][0] // empty' "$OPTS")
+  sw=$(jq -r --arg c "$base" '[.human[]? | select(.camera == $c) | .switch][0] // empty' "$OPTS")
   [ -n "$sw" ] || { echo 0; return; }
   [ "$(curl -s -m 5 -H "$AUTH" "$API/states/$sw" | jq -r '.state // empty' 2>/dev/null)" = "on" ] || { echo 0; return; }
   en=$(jq -r --arg c "$base" '[.motion[]? | select(.cameras | index($c)) | .enabled // empty][0] // empty' "$OPTS")
@@ -251,15 +251,13 @@ human_cam() {  # $1=camera $2=picture file $3=human switch $4=event-recording sw
   done
 }
 
-start_human() {  # one detector per camera of every "motion" entry that has a human switch
-  local m sw en cam
-  while read -r m; do
-    sw=$(jq -r '.human // empty' <<<"$m"); [ -n "$sw" ] || continue
-    en=$(jq -r '.enabled // empty' <<<"$m")
-    for cam in $(jq -r '.cameras[]' <<<"$m"); do
-      human_cam "$cam" "/tmp/frames/$cam.ppm" "$sw" "$en" &
-    done
-  done < <(jq -c '.motion[]?' "$OPTS")
+start_human() {  # one detector per camera listed under "human" (camera + its on/off switch)
+  local cam sw en
+  while IFS=$'\t' read -r cam sw; do
+    [ -n "$cam" ] || continue
+    en=$(jq -r --arg c "$cam" '[.motion[]? | select(.cameras | index($c)) | .enabled // empty][0] // empty' "$OPTS")
+    human_cam "$cam" "/tmp/frames/$cam.ppm" "$sw" "$en" &
+  done < <(jq -r '.human[]? | [.camera, .switch] | @tsv' "$OPTS")
 }
 
 motion_loop() {

@@ -1,5 +1,5 @@
 name: "Camera Recorder"
-version: "0.6.0"
+version: "0.6.1"
 slug: cam_recorder
 description: "Record RTSP cameras in segments, mirror to Google Drive, keep 72h"
 arch: [aarch64, amd64]
@@ -15,6 +15,7 @@ options:
   cameras: []
   motion: []
   purge_saved: []
+  human: []
   probe_events: []
   retention_hours: 72
   segment_seconds: 600
@@ -35,6 +36,9 @@ schema:
         - str
   purge_saved:
     - str
+  human:
+    - camera: str
+      switch: str
   probe_events:
     - str
   retention_hours: int(1,)

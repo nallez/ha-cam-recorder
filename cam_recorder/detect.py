@@ -86,7 +86,7 @@ def read_frame(proc):
 
 
 def run_stream():
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-rtsp_transport", "tcp", "-timeout", "15000000",
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "info", "-rtsp_transport", "tcp", "-timeout", "15000000",
            "-threads", "1", "-analyzeduration", "20000000", "-probesize", "20000000", "-i", URL, "-an", "-vf", "fps=%d,scale=%d:%d" % (FPS, SIZE, SIZE),
            "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
     errfile = "/tmp/ff_%s.log" % CAM
@@ -103,10 +103,10 @@ def run_stream():
             buf = read_frame(proc)
             if buf is None:
                 try:
-                    tail = " | ".join(open(errfile).read().strip().splitlines()[-6:])
+                    tail = " | ".join(open(errfile).read().strip().splitlines()[-14:])
                 except Exception:
                     tail = ""
-                log("stream ended after %d frames: %s" % (frames, tail[:600].replace(URL, "<url>")))
+                log("stream ended after %d frames: %s" % (frames, tail[:1500].replace(URL, "<url>")))
                 return
             frames += 1
             now = time.time()

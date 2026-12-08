@@ -86,8 +86,8 @@ def read_frame(proc):
 
 
 def run_stream():
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-timeout", "15000000",
-           "-threads", "1", "-i", URL, "-an", "-vf", "fps=%d,scale=%d:%d" % (FPS, SIZE, SIZE),
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-rtsp_transport", "tcp", "-timeout", "15000000",
+           "-threads", "1", "-analyzeduration", "20000000", "-probesize", "20000000", "-i", URL, "-an", "-vf", "fps=%d,scale=%d:%d" % (FPS, SIZE, SIZE),
            "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
     errfile = "/tmp/ff_%s.log" % CAM
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=open(errfile, "w"), bufsize=FRAME_BYTES * 4)
@@ -103,10 +103,10 @@ def run_stream():
             buf = read_frame(proc)
             if buf is None:
                 try:
-                    tail = " | ".join(open(errfile).read().strip().splitlines()[-3:])
+                    tail = " | ".join(open(errfile).read().strip().splitlines()[-6:])
                 except Exception:
                     tail = ""
-                log("stream ended after %d frames: %s" % (frames, tail[:300].replace(URL, "<url>")))
+                log("stream ended after %d frames: %s" % (frames, tail[:600].replace(URL, "<url>")))
                 return
             frames += 1
             now = time.time()

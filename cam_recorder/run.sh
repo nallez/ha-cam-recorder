@@ -8,6 +8,10 @@ DPATH=$(jq -r .drive_path $OPTS)
 INT=$(jq -r .upload_interval_seconds $OPTS)
 RET_MIN=$((RET_H*60))
 BASE=/media/cameras
+BUFROOT=/media/cameras_buf   # short-lived FULL frame-rate copy of the main streams of "keyframes only" cameras
+BUFSEG=120                   # seconds per buffer file
+EVT_PRE=10                   # event video starts this many seconds before the event ...
+EVT_POST=120                 # ... and ends this many seconds after it
 export RCLONE_CONFIG=/config/rclone.conf   # add-on's own config dir (addon_config)
 
 if [ ! -f "$RCLONE_CONFIG" ]; then
@@ -60,12 +64,29 @@ want_human() {  # $1=stream name -> prints 1 when person detection wants the pic
   echo 1
 }
 
+want_buf() {  # $1=stream name -> 1 when a full-rate buffer of this MAIN stream is needed (keyframes only + events on)
+  local en
+  case "$1" in *_sub) echo 0; return ;; esac
+  [ "$(want_kf "$1")" = 1 ] || { echo 0; return; }
+  en=$(jq -r --arg c "$1" '[.motion[]? | select(.cameras | index($c)) | .enabled // empty][0] // empty' "$OPTS")
+  if [ -n "$en" ] && [ "$(curl -s -m 5 -H "$AUTH" "$API/states/$en" | jq -r '.state // empty' 2>/dev/null)" = "off" ]; then echo 0; return; fi
+  echo 1
+}
+
 record() {  # $1=name $2=url
   mkdir -p "$BASE/$1"
-  local KF HM
+  local KF HM BM
   while true; do
     KF=$(want_kf "$1")
     HM=$(want_human "$1")
+    BM=$(want_buf "$1")
+    BUFOUT=()
+    if [ "$BM" = 1 ]; then
+      # keyframes-only camera: ALSO keep a full frame-rate copy for a few minutes so events get full quality
+      mkdir -p "$BUFROOT/$1"
+      BUFOUT=(-c copy -f segment -segment_time "$BUFSEG" -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 "$BUFROOT/$1/$1_%Y-%m-%d_%H-%M-%S.mkv")
+      echo "[$1] also keeping a short full frame-rate buffer for events"
+    fi
     FRAMEOUT=()
     if [ "$HM" = 1 ]; then
       # second output of the same ffmpeg: newest 300x300 picture, ~3 per second, for the person detector
@@ -79,13 +100,16 @@ record() {  # $1=name $2=url
     # keyframe-only: still a plain copy, but every non-keyframe packet is dropped (~1 fps, ~90% smaller)
     [ "$KF" = 1 ] && { VOPT="-c copy -bsf:v noise=drop=not(key)"; echo "[$1] keyframe-only recording"; }
     echo "[$1] STREAMINFO $(ffprobe -v error -rtsp_transport tcp -show_entries stream=codec_type,codec_name,profile,width,height,avg_frame_rate,pix_fmt,sample_rate,channels -of compact=p=0:nk=0 "$2" 2>&1 | tr '\n' ' ')"
-    ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp $IOPT -i "$2" $VOPT -f segment -segment_time "$SEG" -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 "$OUT" "${FRAMEOUT[@]}" &
+    ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp $IOPT -i "$2" $VOPT -f segment -segment_time "$SEG" -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 "$OUT" "${BUFOUT[@]}" "${FRAMEOUT[@]}" &
     FP=$!
     # watchdog: a stalled stream keeps ffmpeg alive without writing anything (this left Etuovi empty for days)
     sleep 60
     while kill -0 $FP 2>/dev/null; do
       if [ -z "$(find "$BASE/$1" -name '*.mkv' -mmin -2 2>/dev/null)" ]; then
         echo "[$1] no new data for 2 min, restarting ffmpeg"; kill $FP 2>/dev/null; sleep 3; kill -9 $FP 2>/dev/null; break
+      fi
+      if [ "$(want_buf "$1")" != "$BM" ]; then
+        echo "[$1] event-buffer mode changed, restarting ffmpeg"; kill $FP 2>/dev/null; sleep 3; kill -9 $FP 2>/dev/null; break
       fi
       if [ "$(want_human "$1")" != "$HM" ]; then
         echo "[$1] person-detection mode changed, restarting ffmpeg"; kill $FP 2>/dev/null; sleep 3; kill -9 $FP 2>/dev/null; break
@@ -119,35 +143,41 @@ set_status() {  # $1=id $2=status $3=url
     'map(if .id==$id then .status=$s | .url=$u else . end)' "$EVENTS" > "$EVENTS.tmp" && mv "$EVENTS.tmp" "$EVENTS"
 }
 
-finish_event() {  # $1=id $2=camera folder $3=epoch of the motion
-  local id=$1 cam=$2 ep=$3 now f s i n ci=-1 li=-1 from to off
+finish_event() {  # $1=id $2=camera folder $3=epoch of the event: cut EVT_PRE s before .. EVT_POST s after, full quality
+  local id=$1 cam=$2 ep=$3 now dir segsec f s i from to first off out list n
   local -a F=() S=()
   now=$(date +%s)
-  while read -r f; do
-    [ -n "$f" ] || continue
-    s=$(clip_epoch "$f") || continue
-    F+=("$f"); S+=("$s")
-  done < <(ls "$BASE/$cam"/*.mkv 2>/dev/null | sort)
-  n=${#F[@]}
-  for ((i=0;i<n;i++)); do
-    [ "${S[i]}" -le "$ep" ] && ci=$i
-    [ "${S[i]}" -le $((ep-5)) ] && li=$i
+  [ $now -ge $((ep+EVT_POST+25)) ] || return          # wait until the "after" part has been written
+  from=$((ep-EVT_PRE)); to=$((ep+EVT_POST))
+  for dir in "$BUFROOT/$cam" "$BASE/$cam"; do         # full-rate buffer first, then the normal clips
+    segsec=$BUFSEG; [ "$dir" = "$BASE/$cam" ] && segsec=$SEG
+    F=(); S=()
+    while read -r f; do
+      [ -n "$f" ] || continue
+      s=$(clip_epoch "$f") || continue
+      [ "$s" -le "$to" ] && [ $((s+segsec)) -gt "$from" ] && { F+=("$f"); S+=("$s"); }
+    done < <(ls "$dir"/*.mkv 2>/dev/null | sort)
+    [ ${#F[@]} -gt 0 ] && break
   done
-  if [ $ci -lt 0 ] || [ $((ep-S[ci])) -gt $((SEG+120)) ]; then
-    [ $((now-ep)) -gt $((3*SEG)) ] && set_status "$id" nofile ""
+  n=${#F[@]}
+  if [ "$n" -eq 0 ]; then
+    [ $((now-ep)) -gt 900 ] && { set_status "$id" nofile ""; echo "[motion] no footage found for $id"; }
     return
   fi
-  # wait until the clip after the one containing the motion is complete
-  [ $now -ge $((S[ci]+2*SEG+20)) ] || [ $((now-ep)) -gt $((3*SEG)) ] || return
-  [ $li -ge 0 ] || li=$ci
-  from=$ci; [ $ci -gt 0 ] && from=$((ci-1))
-  to=$ci;   [ $((ci+1)) -lt $n ] && to=$((ci+1))
-  [ $li -lt $from ] && from=$li
+  first=${S[0]}; off=$((from-first)); [ $off -lt 0 ] && off=0
   mkdir -p "$SAVED_ROOT/$cam"
-  for ((i=from;i<=to;i++)); do cp -n "${F[i]}" "$SAVED_ROOT/$cam/"; done
-  off=$((ep-5-S[li])); [ $off -lt 0 ] && off=0
-  set_status "$id" saved "/local/$WEBDIR/$cam/$(basename "${F[li]}")#t=$off"
-  echo "[motion] saved $((to-from+1)) clips for $cam, link starts at ${off}s"
+  out="$SAVED_ROOT/$cam/${cam}_event_$(date -d "@$ep" +%Y-%m-%d_%H-%M-%S).mkv"
+  list="/tmp/evt_$id.txt"; : > "$list"
+  for ((i=0;i<n;i++)); do printf "file '%s'\n" "${F[i]}" >> "$list"; done
+  if ffmpeg -hide_banner -loglevel error -y -f concat -safe 0 -ss "$off" -i "$list" -t $((EVT_PRE+EVT_POST)) -c copy "$out" \
+     && [ -s "$out" ]; then
+    set_status "$id" saved "/local/$WEBDIR/$cam/$(basename "$out")"
+    echo "[motion] saved event video for $cam ($(du -h "$out" | cut -f1), from $n file(s), starts ${EVT_PRE}s before the event)"
+  else
+    rm -f "$out"; echo "[motion] cutting event video failed for $id, will retry"
+    [ $((now-ep)) -gt 900 ] && set_status "$id" nofile ""
+  fi
+  rm -f "$list"
 }
 
 process_events() {
@@ -308,6 +338,7 @@ while true; do
   refresh_modes
   # local retention
   find "$BASE" -name '*.mkv' -mmin +"$RET_MIN" -delete
+  find "$BUFROOT" -name '*.mkv' -mmin +45 -delete 2>/dev/null
   for d in "${BUFDIRS[@]}"; do find "$BASE/$d" -name '*.mkv' -mmin +"$BUF_MIN" -delete; done
   [ -f "$RCLONE_CONFIG" ] || continue
   # skip files still being written (modified in last 2 min)

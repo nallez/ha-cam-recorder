@@ -39,12 +39,25 @@ for c in $(jq -r '.purge_saved[]?' "$OPTS"); do
   fi
 done
 
+want_kf() {  # $1=camera -> prints 1 if its keyframes switch is on (keyframe-only recording)
+  local sw st
+  [ -n "${SUPERVISOR_TOKEN:-}" ] || { echo 0; return; }
+  sw=$(jq -r --arg c "$1" '[.motion[]? | select(.cameras | index($c)) | .keyframes // empty][0] // empty' "$OPTS")
+  [ -n "$sw" ] || { echo 0; return; }
+  st=$(curl -s -m 5 -H "$AUTH" "$API/states/$sw" | jq -r '.state // empty' 2>/dev/null)
+  [ "$st" = "on" ] && echo 1 || echo 0
+}
+
 record() {  # $1=name $2=url
   mkdir -p "$BASE/$1"
+  local KF
   while true; do
+    KF=$(want_kf "$1")
     OUT="$BASE/$1/$1_%Y-%m-%d_%H-%M-%S.mkv"
     IOPT="-use_wallclock_as_timestamps 1 -fflags +genpts"   # rebuild timestamps (cameras send broken ones)
     VOPT="-c copy"                                          # plain copy, no conversion (low CPU)
+    # keyframe-only: still a plain copy, but every non-keyframe packet is dropped (~1 fps, ~90% smaller)
+    [ "$KF" = 1 ] && { VOPT="-c copy -bsf:v noise=drop=not(key)"; echo "[$1] keyframe-only recording"; }
     echo "[$1] STREAMINFO $(ffprobe -v error -rtsp_transport tcp -show_entries stream=codec_type,codec_name,profile,width,height,avg_frame_rate,pix_fmt,sample_rate,channels -of compact=p=0:nk=0 "$2" 2>&1 | tr '\n' ' ')"
     ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp $IOPT -i "$2" $VOPT -f segment -segment_time "$SEG" -segment_atclocktime 1 -reset_timestamps 1 -strftime 1 "$OUT" &
     FP=$!
@@ -53,6 +66,9 @@ record() {  # $1=name $2=url
     while kill -0 $FP 2>/dev/null; do
       if [ -z "$(find "$BASE/$1" -name '*.mkv' -mmin -2 2>/dev/null)" ]; then
         echo "[$1] no new data for 2 min, restarting ffmpeg"; kill $FP 2>/dev/null; sleep 3; kill -9 $FP 2>/dev/null; break
+      fi
+      if [ "$(want_kf "$1")" != "$KF" ]; then
+        echo "[$1] recording mode changed, restarting ffmpeg"; kill $FP 2>/dev/null; sleep 3; kill -9 $FP 2>/dev/null; break
       fi
       sleep 30
     done

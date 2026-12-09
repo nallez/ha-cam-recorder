@@ -1,5 +1,5 @@
 name: "Camera Recorder"
-version: "0.7.1"
+version: "0.7.2"
 slug: cam_recorder
 description: "Record RTSP cameras in segments, mirror to Google Drive, keep 72h"
 arch: [aarch64, amd64]

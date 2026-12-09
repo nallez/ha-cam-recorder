@@ -7,6 +7,7 @@ REMOTE=$(jq -r .drive_remote $OPTS)
 DPATH=$(jq -r .drive_path $OPTS)
 INT=$(jq -r .upload_interval_seconds $OPTS)
 RET_MIN=$((RET_H*60))
+DET_DAYS=$(jq -r '.detection_days // 0' $OPTS)   # days to keep detection videos (0 = forever)
 BASE=/media/cameras
 BUFROOT=/media/cameras_buf   # short-lived FULL frame-rate copy of the main streams of "keyframes only" cameras
 BUFSEG=120                   # seconds per buffer file
@@ -344,10 +345,20 @@ while true; do
   # skip files still being written (modified in last 2 min)
   rclone copy "$BASE" "$REMOTE:$DPATH" --min-age 2m --max-age "${RET_H}h" --transfers 2 "${EXCL[@]}" \
     || echo "upload failed, will retry"
-  rclone delete "$REMOTE:$DPATH" --min-age "${RET_H}h" --drive-use-trash=false || true   # permanent: do not fill Drive trash
-  # motion-saved clips: copied to their own Drive folder, never deleted
+  rclone delete "$REMOTE:$DPATH" --min-age "${RET_H}h" --exclude "Detections/**" --drive-use-trash=false || true   # permanent: do not fill Drive trash
+  # detection videos: one flat Drive folder "Detections" inside the main folder, all cameras, names sort by time
   if [ -d "$SAVED_ROOT" ]; then
-    rclone copy "$SAVED_ROOT" "$REMOTE:$SAVED_REMOTE" --min-age 30s --transfers 2 \
-      || echo "saved-clip upload failed, will retry"
+    touch /data/detect_uploaded
+    find "$SAVED_ROOT" -name 'detect_*.mkv' -mmin +1 2>/dev/null | sort | while read -r f; do
+      b=$(basename "$f")
+      grep -qxF "$b" /data/detect_uploaded && continue
+      rclone copyto "$f" "$REMOTE:$DPATH/Detections/$b" && echo "$b" >> /data/detect_uploaded \
+        || echo "detection upload failed for $b, will retry"
+    done
+    # days to keep detections: 0 = forever
+    if [ "$DET_DAYS" -gt 0 ]; then
+      rclone delete "$REMOTE:$DPATH/Detections" --min-age "${DET_DAYS}d" --drive-use-trash=false || true
+      find "$SAVED_ROOT" -name 'detect_*.mkv' -mtime +"$DET_DAYS" -delete 2>/dev/null
+    fi
   fi
 done

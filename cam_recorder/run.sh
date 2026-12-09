@@ -337,6 +337,12 @@ refresh_modes() {
 while true; do
   sleep "$INT"
   refresh_modes
+  # retention settings come from dashboard helpers (add-on options are only the fallback)
+  v=$(curl -s -m 5 -H "$AUTH" "$API/states/input_number.recording_retention_hours" | jq -r '.state // empty' 2>/dev/null)
+  v=${v%.*}; [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 1 ] && RET_H=$v
+  v=$(curl -s -m 5 -H "$AUTH" "$API/states/input_number.detection_keep_days" | jq -r '.state // empty' 2>/dev/null)
+  v=${v%.*}; [[ "$v" =~ ^[0-9]+$ ]] && DET_DAYS=$v
+  RET_MIN=$((RET_H*60))
   # local retention
   find "$BASE" -name '*.mkv' -mmin +"$RET_MIN" -delete
   find "$BUFROOT" -name '*.mkv' -mmin +45 -delete 2>/dev/null

@@ -166,7 +166,7 @@ finish_event() {  # $1=id $2=camera folder $3=epoch of the event: cut EVT_PRE s 
   fi
   first=${S[0]}; off=$((from-first)); [ $off -lt 0 ] && off=0
   mkdir -p "$SAVED_ROOT/$cam"
-  out="$SAVED_ROOT/$cam/${cam}_event_$(date -d "@$ep" +%Y-%m-%d_%H-%M-%S).mkv"
+  out="$SAVED_ROOT/$cam/detect_${cam}_$(date -d "@$ep" +%Y-%m-%d_%H-%M-%S).mkv"
   list="/tmp/evt_$id.txt"; : > "$list"
   for ((i=0;i<n;i++)); do printf "file '%s'\n" "${F[i]}" >> "$list"; done
   if ffmpeg -hide_banner -loglevel error -y -f concat -safe 0 -ss "$off" -i "$list" -t $((EVT_PRE+EVT_POST)) -c copy "$out" \

@@ -348,18 +348,14 @@ while true; do
   find "$BUFROOT" -name '*.mkv' -mmin +45 -delete 2>/dev/null
   for d in "${BUFDIRS[@]}"; do find "$BASE/$d" -name '*.mkv' -mmin +"$BUF_MIN" -delete; done
   [ -f "$RCLONE_CONFIG" ] || continue
-  # skip files still being written (modified in last 2 min)
-  rclone copy "$BASE" "$REMOTE:$DPATH" --min-age 2m --max-age "${RET_H}h" --transfers 2 "${EXCL[@]}" \
-    || echo "upload failed, will retry"
-  rclone delete "$REMOTE:$DPATH" --min-age "${RET_H}h" --exclude "Detections/**" --drive-use-trash=false || true   # permanent: do not fill Drive trash
-  # detection videos: one flat Drive folder "Detections" inside the main folder, all cameras, names sort by time
+  # detection videos: one flat Drive folder "Detections" inside the main folder, all cameras. Newest first, done BEFORE the big clip upload.
   if [ -d "$SAVED_ROOT" ]; then
     touch /data/detect_uploaded
-    find "$SAVED_ROOT" -name 'detect_*.mkv' -mmin +1 2>/dev/null | sort | while read -r f; do
+    find "$SAVED_ROOT" -name 'detect_*.mkv' -mmin +1 -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2- | while read -r f; do
       b=$(basename "$f")
       grep -qxF "$b" /data/detect_uploaded && continue
-      rclone copyto "$f" "$REMOTE:$DPATH/Detections/$b" && echo "$b" >> /data/detect_uploaded \
-        || echo "detection upload failed for $b, will retry"
+      if rclone copyto "$f" "$REMOTE:$DPATH/Detections/$b"; then echo "$b" >> /data/detect_uploaded; echo "[detections] uploaded $b"
+      else echo "[detections] upload failed for $b, will retry"; fi
     done
     # days to keep detections: 0 = forever
     if [ "$DET_DAYS" -gt 0 ]; then
@@ -367,4 +363,8 @@ while true; do
       find "$SAVED_ROOT" -name 'detect_*.mkv' -mtime +"$DET_DAYS" -delete 2>/dev/null
     fi
   fi
+  # skip files still being written (modified in last 2 min)
+  rclone copy "$BASE" "$REMOTE:$DPATH" --min-age 2m --max-age "${RET_H}h" --transfers 2 "${EXCL[@]}" \
+    || echo "upload failed, will retry"
+  rclone delete "$REMOTE:$DPATH" --min-age "${RET_H}h" --exclude "Detections/**" --drive-use-trash=false || true   # permanent: do not fill Drive trash
 done
